@@ -88,6 +88,6 @@ unsafe extern "C" fn unsound_set(mf: *mut MFloats64, a: *mut MFloat64) {
 }
 ```
 
-The reason is that we need to insert a write barrier after changing what value a field points to,[^1] but we can't do that here because we can't access the Julia's C API.
+The reason is that we need to insert a write barrier when we change what value a field points to,[^1] but we can't do that here because we can't access the Julia's C API.
 
-[^1]: Managed data starts out as a young object, after surviving garbage collection it becomes old. In practice, most objects never become old, and the GC can do an incremental collection where it only looks at young objects. If a mutation can cause an old object to reference a young one, a write barrier must be inserted after that mutation. This ensures the GC is aware that this old object references a young one, and must be included in an incremental collection.
+[^1]: Managed data starts out as a young object, after surviving garbage collection it becomes old. In practice, most objects never become old, and the GC can do an incremental collection where it only looks at young objects. If a mutation can cause an old object to reference a young one, a write barrier must be inserted when they are mutated. This ensures the GC is aware that this old object references a young one, and must be included in an incremental collection.
