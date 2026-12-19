@@ -12,16 +12,33 @@ If a field has a type that references Julia data but doesn't implement `Mark`, e
 
 To implement a custom mark function correctly, we must mark every instance of Julia data referenced by that type. In the case of `HashMap<String, WeakValue>`, this means iterating over all values in the map and calling `Mark::mark` on every one with the provided `ptls` and `parent`, and returning the sum of their return values.
 
-## Write barriers
+## Updating fields that reference Julia data
 
-A custom mark function isn't the only thing we need to maintain GC invariants, we'll use the word object to refer to an instance of a managed type. The GC has two generations, young and old. A newly allocated object is young, if it survives a collection cycle it becomes old. The GC can do a full collection cycle and look at both generations, or an incremental one and just look at the young generation. If a young object is only referenced by an old one, we hit a snag: an incremental run only looks at young objects, so it should never see that reference in an old object and free it. To prevent this from happening, we have to insert a write barrier whenever we start referencing an object that might be young. Two cases where a write barrier must be inserted are setting a field to another object, and adding an object to a collection.
+A custom mark function isn't the only thing we need to maintain GC invariants, if a foreign type contains references to other data managed by the GC, we need to inform it when mutate them to point to another object. To understand why this is the case, we'll use the word object to refer to an instance of a managed type. The GC has two generations, young and old. A newly allocated object is young, if it survives a collection cycle it becomes old. The GC can do a full collection cycle and look at both generations, or an incremental one and just look at the young generation. If a young object is only referenced by an old one, we hit a snag: an incremental run only looks at young objects, so it should never see that reference in an old object and free it. To avoid this, we need to inform the GC that an old object contains a refence to young data, and we do so by inserting a write barrier. The only way to do so is by using the `WriteSlot` and `WriteSlotAtomic` traits. The trait method `write_slot` updates the field returned by the closure, and inserts the write barrier.
 
 <!-- LIBTEST START -->
 ```rust,ignore
 use std::collections::HashMap;
 
 use jlrs::{
-    data::{managed::value::{typed::{TypedValue, TypedValueRet}, ValueRet}, types::foreign_type::{mark::Mark, ForeignType}}, prelude::*,  weak_handle
+    data::{
+        managed::{
+            erase_scope_lifetime, 
+            value::{
+                typed::{
+                    TypedValue, TypedValueRet
+                }, 
+                ValueRet
+            }
+        }, 
+        types::foreign_type::{
+            mark::Mark, 
+            ForeignType
+        },
+        write_slot::WriteSlot,
+    }, 
+    prelude::*,
+    weak_handle_unchecked
 };
 
 // We can introduce additional generics as long as they can be inferred.
@@ -36,7 +53,7 @@ unsafe fn mark_map<M: Mark, P: ForeignType>(
 #[derive(ForeignType)]
 pub struct ForeignThing {
     #[jlrs(mark)]
-    a: WeakValue<'static, 'static>,
+    a: Option<WeakValue<'static, 'static>>,
     #[jlrs(mark_with = mark_map)]
     b: HashMap<(), WeakValue<'static, 'static>>,
 }
@@ -46,29 +63,24 @@ unsafe impl Sync for ForeignThing {}
 
 impl ForeignThing {
     pub fn new(value: Value<'_, 'static>) -> TypedValueRet<ForeignThing> {
-        match weak_handle!() {
-            Ok(handle) => {
-                TypedValue::new(
-                    handle,
-                    ForeignThing {
-                        a: value.leak(),
-                        b: HashMap::default(),
-                    },
-                )
-                .leak()
+        let weak_handle = unsafe { weak_handle_unchecked!() };
+        TypedValue::new(
+            weak_handle,
+            ForeignThing {
+                a: Some(value.leak()),
+                b: HashMap::default(),
             },
-            Err(_) => panic!("not called from Julia"),
-        }
+        )
+        .leak()
     }
 
     pub fn get(&self) -> ValueRet {
-        unsafe { self.a.assume_owned().leak() }
+        unsafe { self.a.unwrap().assume_owned().leak() }
     }
 
-    pub fn set(&mut self, value: Value) {
+    pub fn set(&mut self, value: Value<'_, 'static>) {
         unsafe {
-            self.a = value.assume_owned().leak();
-            self.write_barrier(self.a, self);
+            self.write_slot(|s| &mut s.a, Some(erase_scope_lifetime(value)));
         }
     }
 }
@@ -79,7 +91,7 @@ julia_module! {
     struct ForeignThing;
     in ForeignThing fn new(value: Value<'_, 'static>) -> TypedValueRet<ForeignThing> as ForeignThing;
     in ForeignThing fn get(&self) -> ValueRet;
-    in ForeignThing fn set(&mut self, value: Value);
+    in ForeignThing fn set(&mut self, value: Value<'_, 'static>);
 }
 ```
 <!-- LIBTEST END -->
